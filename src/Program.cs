@@ -7,8 +7,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Codex Reset Widget")]
 [assembly: AssemblyDescription("Tibo(@thsottiaux) Codex reset countdown desktop widget")]
 [assembly: AssemblyProduct("GPTResetWidget")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.4.2.0")]
+[assembly: AssemblyFileVersion("1.4.2.0")]
 
 namespace GPTResetWidget
 {

@@ -20,6 +20,7 @@ namespace GPTResetWidget
         private ResetState _state;
         private bool _isFetching;
         private bool _isCheckingUpdate;
+        private bool _isUpdating;
         private DateTime _nextGitUpdateCheckUtc = DateTime.UtcNow.AddHours(1);
         private bool _isDragging;
         private Point _dragStartCursor;
@@ -220,6 +221,40 @@ namespace GPTResetWidget
             Task.Run(delegate
             {
                 GitUpdateCheckResult res = GitUpdater.CheckForUpdate();
+                string updateError = "";
+                bool readyToRestart = false;
+
+                if (res.Available && !string.IsNullOrEmpty(res.DownloadUrl))
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        try
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                _isUpdating = true;
+                                _lastRenderKey = "";
+                                Invalidate();
+                                _trayIcon.ShowBalloonTip(
+                                    4000,
+                                    "Codex Reset Widget 업데이트",
+                                    res.Message + " — 잠시 후 위젯이 재시작 됩니다.",
+                                    ToolTipIcon.Info);
+                            }));
+                        }
+                        catch
+                        {
+                        }
+                    }
+
+                    readyToRestart = GitUpdater.DownloadAndApplyUpdate(res.DownloadUrl, out updateError);
+                    if (readyToRestart)
+                    {
+                        // 사용자가 위젯 안내 문구를 인지할 수 있도록 잠시 대기
+                        System.Threading.Thread.Sleep(900);
+                    }
+                }
+
                 if (!IsDisposed && IsHandleCreated)
                 {
                     try
@@ -227,19 +262,20 @@ namespace GPTResetWidget
                         BeginInvoke((Action)(delegate
                         {
                             _isCheckingUpdate = false;
-                            if (res.Available)
+                            if (readyToRestart)
                             {
+                                ExitApplication();
+                            }
+                            else if (res.Available)
+                            {
+                                _isUpdating = false;
+                                _lastRenderKey = "";
+                                Invalidate();
                                 _trayIcon.ShowBalloonTip(
                                     4000,
-                                    "Codex Reset Widget 업데이트",
-                                    res.Message + " — 자동 업데이트를 적용합니다.",
-                                    ToolTipIcon.Info);
-                                string updateError = "";
-                                bool readyToRestart = false;
-                                if (res.Available && !string.IsNullOrEmpty(res.DownloadUrl))
-                                {
-                                    readyToRestart = GitUpdater.DownloadAndApplyUpdate(res.DownloadUrl, out updateError);
-                                }
+                                    "Codex Reset Widget 업데이트 실패",
+                                    string.IsNullOrEmpty(updateError) ? "다운로드 또는 교체 준비에 실패했습니다." : updateError,
+                                    ToolTipIcon.Warning);
                             }
                             else if (userInitiated)
                             {
@@ -390,11 +426,12 @@ namespace GPTResetWidget
         {
             string hero = GetHeroText();
             string meta = GetMetaText();
-            return string.Format("{0}|{1}|{2}|{3}|{4}",
+            return string.Format("{0}|{1}|{2}|{3}|{4}|{5}",
                 _state.Status,
                 hero,
                 meta,
                 _isFetching ? "1" : "0",
+                _isUpdating ? "1" : "0",
                 _hoverRefresh ? "1" : "0");
         }
 
@@ -423,7 +460,7 @@ namespace GPTResetWidget
             }
 
             // 1) 상단 헤더: 상태 점 + 라벨 + 새로고침 아이콘
-            Color dotColor = GetStatusColor();
+            Color dotColor = _isUpdating ? Color.FromArgb(245, 183, 66) : GetStatusColor();
             using (var glowBrush = new SolidBrush(Color.FromArgb(55, dotColor)))
             {
                 g.FillEllipse(glowBrush, 11, 10, 14, 14);
@@ -436,6 +473,19 @@ namespace GPTResetWidget
             using (var headerBrush = new SolidBrush(Color.FromArgb(170, 180, 198)))
             {
                 g.DrawString("CODEX RESET", _fontHeader, headerBrush, 28, 10);
+            }
+
+            // 업데이트 진행 중에는 시간을 지우고 안내 문구만 표시
+            if (_isUpdating)
+            {
+                using (var titleBrush = new SolidBrush(Color.FromArgb(244, 247, 252)))
+                using (var subBrush = new SolidBrush(Color.FromArgb(170, 180, 198)))
+                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                {
+                    g.DrawString("업데이트 진행중입니다.", _fontHeroKor, titleBrush, new RectangleF(8, 32, Width - 16, 24), sf);
+                    g.DrawString("잠시 후 위젯이 재시작 됩니다.", _fontMeta, subBrush, new RectangleF(8, 57, Width - 16, 20), sf);
+                }
+                return;
             }
 
             Color refreshColor = _isFetching

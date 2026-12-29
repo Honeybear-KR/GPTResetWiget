@@ -19,7 +19,7 @@ namespace GPTResetWidget
 
     public static class GitUpdater
     {
-        public const string CurrentVersion = "1.4.1";
+        public const string CurrentVersion = "1.4.2";
         private const string LatestReleaseApiUrl = "https://api.github.com/repos/Honeybear-KR/GPTResetWiget/releases/latest";
         private const string UserAgent = "GPTResetWidget/" + CurrentVersion;
         private const int TimeoutMs = 15000;
@@ -150,6 +150,7 @@ namespace GPTResetWidget
                 }
 
                 int pid = Process.GetCurrentProcess().Id;
+                string logFile = Path.Combine(Path.GetTempPath(), "gpt_reset_update.log");
                 var sb = new StringBuilder();
                 sb.AppendLine("@echo off");
                 sb.AppendLine("setlocal");
@@ -157,12 +158,32 @@ namespace GPTResetWidget
                 sb.AppendLine("set \"SRC=" + tempNewExe + "\"");
                 sb.AppendLine("set \"DST=" + currentExePath + "\"");
                 sb.AppendLine("set \"WDIR=" + currentDir + "\"");
+                sb.AppendLine("set \"LOG=" + logFile + "\"");
+                sb.AppendLine("echo [%DATE% %TIME%] Updater started for PID %PID% > \"%LOG%\"");
+                sb.AppendLine("set /a WAIT_TRIES=0");
                 sb.AppendLine(":waitloop");
                 sb.AppendLine("tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL");
-                sb.AppendLine("if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto waitloop)");
-                sb.AppendLine("copy /y \"%SRC%\" \"%DST%\" >NUL");
-                sb.AppendLine("if errorlevel 1 (timeout /t 1 /nobreak >NUL & copy /y \"%SRC%\" \"%DST%\" >NUL)");
+                sb.AppendLine("if not errorlevel 1 (");
+                sb.AppendLine("  set /a WAIT_TRIES+=1");
+                sb.AppendLine("  if %WAIT_TRIES% GEQ 20 taskkill /F /PID %PID% >NUL 2>&1");
+                sb.AppendLine("  ping -n 2 127.0.0.1 >NUL");
+                sb.AppendLine("  goto waitloop");
+                sb.AppendLine(")");
+                sb.AppendLine("set /a COPY_TRIES=0");
+                sb.AppendLine(":copyloop");
+                sb.AppendLine("copy /y \"%SRC%\" \"%DST%\" >NUL 2>> \"%LOG%\"");
+                sb.AppendLine("if errorlevel 1 (");
+                sb.AppendLine("  set /a COPY_TRIES+=1");
+                sb.AppendLine("  if %COPY_TRIES% LSS 10 (");
+                sb.AppendLine("    ping -n 2 127.0.0.1 >NUL");
+                sb.AppendLine("    goto copyloop");
+                sb.AppendLine("  )");
+                sb.AppendLine("  echo [%DATE% %TIME%] Copy failed after retries >> \"%LOG%\"");
+                sb.AppendLine("  goto finish");
+                sb.AppendLine(")");
+                sb.AppendLine("echo [%DATE% %TIME%] Copy succeeded >> \"%LOG%\"");
                 sb.AppendLine("del /f /q \"%SRC%\" >NUL 2>&1");
+                sb.AppendLine(":finish");
                 sb.AppendLine("start \"\" /D \"%WDIR%\" \"%DST%\"");
                 sb.AppendLine("del /f /q \"%~f0\" >NUL 2>&1");
                 sb.AppendLine("endlocal");
