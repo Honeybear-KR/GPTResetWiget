@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
+using System.Text;
 
 namespace GPTResetWidget
 {
@@ -8,148 +11,230 @@ namespace GPTResetWidget
     {
         public bool Available { get; set; }
         public bool Succeeded { get; set; }
-        public string LocalHash { get; set; }
-        public string RemoteHash { get; set; }
+        public string CurrentVersion { get; set; }
+        public string LatestVersion { get; set; }
+        public string DownloadUrl { get; set; }
         public string Message { get; set; }
     }
 
-    /// <summary>
-    /// 연결된 Git 원격 저장소(origin)의 최신 커밋을 확인하고,
-    /// 새 버전이 있으면 update.bat을 통해 자동 pull -> 재빌드 -> 재실행합니다.
-    /// </summary>
     public static class GitUpdater
     {
-        public static string ResolveProjectRoot()
-        {
-            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-            string current = exeDir;
-            for (int i = 0; i < 4 && !string.IsNullOrEmpty(current); i++)
-            {
-                if (Directory.Exists(Path.Combine(current, ".git")) &&
-                    File.Exists(Path.Combine(current, "update.bat")))
-                {
-                    return current;
-                }
-                DirectoryInfo parent = Directory.GetParent(current.TrimEnd('\\', '/'));
-                current = parent != null ? parent.FullName : null;
-            }
-            return null;
-        }
+        public const string CurrentVersion = "1.4.0";
+        private const string LatestReleaseApiUrl = "https://api.github.com/repos/Honeybear-KR/GPTResetWiget/releases/latest";
+        private const string UserAgent = "GPTResetWidget/" + CurrentVersion;
+        private const int TimeoutMs = 15000;
 
         public static GitUpdateCheckResult CheckForUpdate()
         {
-            var result = new GitUpdateCheckResult();
-            string root = ResolveProjectRoot();
-            if (string.IsNullOrEmpty(root))
+            var result = new GitUpdateCheckResult { CurrentVersion = CurrentVersion };
+            string json;
+            int statusCode;
+
+            if (!TryGetString(LatestReleaseApiUrl, out json, out statusCode))
             {
-                result.Message = "Git 저장소 또는 update.bat을 찾을 수 없습니다.";
+                if (statusCode == 404)
+                {
+                    result.Succeeded = true;
+                    result.Message = "아직 게시된 릴리즈가 없습니다 (현재 v" + CurrentVersion + ")";
+                    return result;
+                }
+                result.Message = "릴리즈 확인 실패 (네트워크 또는 API 제한)";
                 return result;
             }
 
-            string remoteOut;
-            if (!RunGit(root, "remote get-url origin", 8000, out remoteOut) || string.IsNullOrWhiteSpace(remoteOut))
-            {
-                result.Message = "origin 원격 저장소가 연결되어 있지 않습니다.";
-                return result;
-            }
+            Dictionary<string, object> release;
+            try { release = MiniJson.AsDict(MiniJson.Parse(json)); }
+            catch { result.Message = "릴리즈 정보 파싱 실패"; return result; }
+            if (release == null) { result.Message = "릴리즈 응답이 비어 있습니다."; return result; }
 
-            string fetchOut;
-            if (!RunGit(root, "fetch origin --quiet", 15000, out fetchOut))
-            {
-                result.Message = "원격 저장소 조회 실패 (오프라인 또는 인증 필요)";
-                return result;
-            }
+            string tagName = MiniJson.GetString(release, "tag_name") ?? "";
+            string normalizedLatest = tagName.Trim().TrimStart('v', 'V');
+            result.LatestVersion = normalizedLatest;
 
-            string localRev, remoteRev;
-            if (!RunGit(root, "rev-parse HEAD", 5000, out localRev) ||
-                !RunGit(root, "rev-parse @{u}", 5000, out remoteRev))
+            Version currentVer, latestVer;
+            if (!TryParseVersion(CurrentVersion, out currentVer) || !TryParseVersion(normalizedLatest, out latestVer))
             {
                 result.Succeeded = true;
-                result.Message = "추적 중인 원격 브랜치가 없습니다.";
+                result.Message = "버전 형식을 비교할 수 없습니다 (" + tagName + ")";
                 return result;
             }
 
-            localRev = localRev.Trim();
-            remoteRev = remoteRev.Trim();
             result.Succeeded = true;
-            result.LocalHash = localRev.Length >= 7 ? localRev.Substring(0, 7) : localRev;
-            result.RemoteHash = remoteRev.Length >= 7 ? remoteRev.Substring(0, 7) : remoteRev;
-
-            if (!string.Equals(localRev, remoteRev, StringComparison.OrdinalIgnoreCase))
+            if (latestVer <= currentVer)
             {
-                result.Available = true;
-                result.Message = string.Format("새 업데이트 발견 ({0} → {1})", result.LocalHash, result.RemoteHash);
-            }
-            else
-            {
-                result.Available = false;
-                result.Message = "이미 최신 버전입니다 (" + result.LocalHash + ")";
+                result.Message = "이미 최신 버전입니다 (v" + CurrentVersion + ")";
+                return result;
             }
 
+            string downloadUrl = null;
+            object assetsObj;
+            if (release.TryGetValue("assets", out assetsObj))
+            {
+                var assets = MiniJson.AsList(assetsObj);
+                if (assets != null)
+                {
+                    foreach (object item in assets)
+                    {
+                        var asset = MiniJson.AsDict(item);
+                        if (asset == null) continue;
+                        string name = MiniJson.GetString(asset, "name") ?? "";
+                        string url = MiniJson.GetString(asset, "browser_download_url") ?? "";
+                        if (string.IsNullOrEmpty(url)) continue;
+
+                        if (name.Equals("GPTResetWidget.exe", StringComparison.OrdinalIgnoreCase))
+                        {
+                            downloadUrl = url;
+                            break;
+                        }
+                        if (downloadUrl == null && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                            downloadUrl = url;
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(downloadUrl))
+            {
+                result.Message = "새 버전(v" + normalizedLatest + ")에 실행 파일 에셋이 없습니다.";
+                return result;
+            }
+
+            result.Available = true;
+            result.DownloadUrl = downloadUrl;
+            result.Message = string.Format("새 버전 발견 (v{0} → v{1})", CurrentVersion, normalizedLatest);
             return result;
         }
 
-        public static bool LaunchSelfUpdate()
+        public static bool DownloadAndApplyUpdate(string downloadUrl, out string errorMessage)
         {
-            string root = ResolveProjectRoot();
-            if (string.IsNullOrEmpty(root))
-                return false;
+            errorMessage = "";
+            if (string.IsNullOrWhiteSpace(downloadUrl)) { errorMessage = "다운로드 URL이 비어 있습니다."; return false; }
 
-            string batPath = Path.Combine(root, "update.bat");
-            if (!File.Exists(batPath))
-                return false;
+            string currentExePath = Process.GetCurrentProcess().MainModule.FileName;
+            string currentDir = Path.GetDirectoryName(currentExePath);
+            string tempNewExe = Path.Combine(Path.GetTempPath(), "GPTResetWidget_update.exe");
+            string updaterScript = Path.Combine(Path.GetTempPath(), "gpt_reset_apply_update.cmd");
 
             try
             {
-                var psi = new ProcessStartInfo
+                var req = (HttpWebRequest)WebRequest.Create(downloadUrl);
+                req.Method = "GET";
+                req.UserAgent = UserAgent;
+                req.AllowAutoRedirect = true;
+                req.Timeout = 30000;
+                req.ReadWriteTimeout = 30000;
+
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var input = resp.GetResponseStream())
+                using (var output = new FileStream(tempNewExe, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    if (input == null) { errorMessage = "다운로드 스트림을 열 수 없습니다."; return false; }
+                    input.CopyTo(output);
+                }
+
+                // PE(MZ) 시그니처 및 크기 검증
+                var fi = new FileInfo(tempNewExe);
+                if (!fi.Exists || fi.Length < 10240)
+                {
+                    errorMessage = "다운로드된 파일 크기가 비정상적입니다.";
+                    TryDelete(tempNewExe);
+                    return false;
+                }
+                using (var fs = new FileStream(tempNewExe, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fs.ReadByte() != 0x4D || fs.ReadByte() != 0x5A)
+                    {
+                        errorMessage = "유효한 Windows 실행 파일(.exe)이 아닙니다.";
+                        TryDelete(tempNewExe);
+                        return false;
+                    }
+                }
+
+                int pid = Process.GetCurrentProcess().Id;
+                var sb = new StringBuilder();
+                sb.AppendLine("@echo off");
+                sb.AppendLine("setlocal");
+                sb.AppendLine("set \"PID=" + pid + "\"");
+                sb.AppendLine("set \"SRC=" + tempNewExe + "\"");
+                sb.AppendLine("set \"DST=" + currentExePath + "\"");
+                sb.AppendLine("set \"WDIR=" + currentDir + "\"");
+                sb.AppendLine(":waitloop");
+                sb.AppendLine("tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL");
+                sb.AppendLine("if not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto waitloop)");
+                sb.AppendLine("copy /y \"%SRC%\" \"%DST%\" >NUL");
+                sb.AppendLine("if errorlevel 1 (timeout /t 1 /nobreak >NUL & copy /y \"%SRC%\" \"%DST%\" >NUL)");
+                sb.AppendLine("del /f /q \"%SRC%\" >NUL 2>&1");
+                sb.AppendLine("start \"\" /D \"%WDIR%\" \"%DST%\"");
+                sb.AppendLine("del /f /q \"%~f0\" >NUL 2>&1");
+                sb.AppendLine("endlocal");
+
+                File.WriteAllText(updaterScript, sb.ToString(), Encoding.Default);
+
+                Process.Start(new ProcessStartInfo
                 {
                     FileName = "cmd.exe",
-                    Arguments = "/c \"\"" + batPath + "\"\"",
-                    WorkingDirectory = root,
+                    Arguments = "/c \"\"" + updaterScript + "\"\"",
                     UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                Process.Start(psi);
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                });
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                errorMessage = ex.Message;
+                TryDelete(tempNewExe);
                 return false;
             }
         }
 
-        private static bool RunGit(string workingDir, string args, int timeoutMs, out string stdout)
+        private static bool TryGetString(string url, out string body, out int statusCode)
         {
-            stdout = "";
+            body = "";
+            statusCode = 0;
             try
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "git",
-                    Arguments = args,
-                    WorkingDirectory = workingDir,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.UserAgent = UserAgent;
+                req.Accept = "application/vnd.github+json";
+                req.Timeout = TimeoutMs;
+                req.ReadWriteTimeout = TimeoutMs;
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
 
-                using (Process p = Process.Start(psi))
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var stream = resp.GetResponseStream())
                 {
-                    if (p == null) return false;
-                    stdout = p.StandardOutput.ReadToEnd();
-                    if (!p.WaitForExit(timeoutMs))
+                    statusCode = (int)resp.StatusCode;
+                    if (stream == null) return false;
+                    using (var reader = new StreamReader(stream, Encoding.UTF8))
                     {
-                        try { p.Kill(); } catch { }
-                        return false;
+                        body = reader.ReadToEnd();
+                        return true;
                     }
-                    return p.ExitCode == 0;
                 }
             }
-            catch
+            catch (WebException wex)
             {
+                var errResp = wex.Response as HttpWebResponse;
+                if (errResp != null) statusCode = (int)errResp.StatusCode;
                 return false;
             }
+            catch { return false; }
+        }
+
+        private static bool TryParseVersion(string raw, out Version version)
+        {
+            version = null;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string clean = raw.Trim().TrimStart('v', 'V');
+            int dash = clean.IndexOf('-');
+            if (dash > 0) clean = clean.Substring(0, dash);
+            return Version.TryParse(clean, out version);
+        }
+
+        private static void TryDelete(string path)
+        {
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
         }
     }
 }
