@@ -97,7 +97,7 @@ namespace GPTResetWidget
             var manualItem = new ToolStripMenuItem("예정 시각 수동 설정...", null, OpenManualDialog);
             var accountUsageItem = new ToolStripMenuItem("내 계정 리셋 확인 (ChatGPT)", null, delegate { OpenUrl("https://chatgpt.com/codex/settings/usage"); });
             var openSourceItem = new ToolStripMenuItem("원본 공지 / 사이트 열기", null, delegate { OpenSourceUrl(); });
-            var updateItem = new ToolStripMenuItem("업데이트 확인 (Git)", null, delegate { CheckGitUpdateAsync(true); });
+            var updateItem = new ToolStripMenuItem("업데이트 확인 (v" + GitUpdater.CurrentVersion + ")", null, delegate { CheckGitUpdateAsync(true); });
             var toggleVisibleItem = new ToolStripMenuItem("위젯 표시/숨기기", null, ToggleVisibility);
             var exitItem = new ToolStripMenuItem("종료", null, delegate { ExitApplication(); });
 
@@ -232,7 +232,12 @@ namespace GPTResetWidget
                                     "Codex Reset Widget 업데이트",
                                     res.Message + " — 자동 업데이트를 적용합니다.",
                                     ToolTipIcon.Info);
-                                GitUpdater.LaunchSelfUpdate();
+                                string updateError = "";
+                                bool readyToRestart = false;
+                                if (res.Available && !string.IsNullOrEmpty(res.DownloadUrl))
+                                {
+                                    readyToRestart = GitUpdater.DownloadAndApplyUpdate(res.DownloadUrl, out updateError);
+                                }
                             }
                             else if (userInitiated)
                             {
