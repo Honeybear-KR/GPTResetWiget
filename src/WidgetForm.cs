@@ -98,6 +98,7 @@ namespace GPTResetWidget
             var accountUsageItem = new ToolStripMenuItem("내 계정 리셋 확인 (ChatGPT)", null, delegate { OpenUrl("https://chatgpt.com/codex/settings/usage"); });
             var openSourceItem = new ToolStripMenuItem("원본 공지 / 사이트 열기", null, delegate { OpenSourceUrl(); });
             var updateItem = new ToolStripMenuItem("업데이트 확인 (v" + GitUpdater.CurrentVersion + ")", null, delegate { CheckGitUpdateAsync(true); });
+            var githubItem = new ToolStripMenuItem("GitHub 방문 (★ Star)", null, delegate { OpenUrl("https://github.com/Honeybear-KR/GPTResetWiget"); });
             var toggleVisibleItem = new ToolStripMenuItem("위젯 표시/숨기기", null, ToggleVisibility);
             var exitItem = new ToolStripMenuItem("종료", null, delegate { ExitApplication(); });
 
@@ -107,6 +108,7 @@ namespace GPTResetWidget
             _menu.Items.Add(accountUsageItem);
             _menu.Items.Add(openSourceItem);
             _menu.Items.Add(updateItem);
+            _menu.Items.Add(githubItem);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(toggleVisibleItem);
             _menu.Items.Add(exitItem);
