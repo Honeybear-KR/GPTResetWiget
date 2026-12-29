@@ -1,0 +1,27 @@
+# Build outputs & packaged binaries
+dist/
+*.exe
+*.dll
+*.pdb
+*.zip
+
+# Local shortcuts & OS files
+*.lnk
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Visual Studio / IDE / Editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.cache
+bin/
+obj/
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
