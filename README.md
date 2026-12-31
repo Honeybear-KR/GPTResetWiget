@@ -4,7 +4,7 @@ OpenAI Codex 리드 Tibo(`@thsottiaux`)의 X(트위터) 공지·답글을 추적
 
 - .NET Framework 4.8 기본 `csc.exe` 빌드 (외부 NuGet 의존성 없음)
 - 단일 실행 파일 배포 (`dist/GPTResetWidget_latest.exe`)
-- 현재 버전: `v1.4.2`
+- 현재 버전: `v1.5.0`
 
 ---
 
@@ -38,7 +38,7 @@ OpenAI Codex 리드 Tibo(`@thsottiaux`)의 X(트위터) 공지·답글을 추적
 | `예정 시각 수동 설정...` | 자동 감지와 별도로 사용자가 원하는 리셋 예정 시각을 직접 지정할 수 있습니다. |
 | `내 계정 리셋 확인 (ChatGPT)` | 기본 브라우저에서 ChatGPT Codex 사용량/리셋 확인 페이지(`chatgpt.com/codex/settings/usage`)를 엽니다. |
 | `원본 공지 / 사이트 열기` | 현재 표시된 일정의 원본 공지 또는 추적 사이트를 브라우저로 엽니다. |
-| `업데이트 확인 (v1.4.2)` | GitHub Releases의 최신 릴리즈 태그와 현재 버전을 비교하고, 새 버전이 있으면 자동 업데이트를 진행합니다. |
+| `업데이트 확인 (v1.5.0)` | GitHub Releases의 최신 릴리즈 태그와 현재 버전을 비교하고, 새 버전이 있으면 자동 업데이트를 진행합니다. |
 | `GitHub 방문 (★ Star)` | 프로젝트 GitHub 저장소(`Honeybear-KR/GPTResetWiget`)를 브라우저로 엽니다. |
 | `위젯 표시/숨기기` | 바탕화면 위젯 창을 숨기거나 다시 표시합니다. (숨겨도 트레이 아이콘은 유지) |
 | `종료` | 위젯과 트레이 아이콘을 완전히 종료합니다. |
@@ -79,7 +79,7 @@ OpenAI Codex 리드 Tibo(`@thsottiaux`)의 X(트위터) 공지·답글을 추적
 단일 `.exe` 파일만 배포해도 GitHub Releases에 새 버전이 올라오면 자동으로 교체·재시작됩니다.
 
 1. **버전 확인 (`GitUpdater.cs`)**
-   - GitHub Releases `latest` API의 태그와 현재 버전(`CurrentVersion = "1.4.2"`)을 비교합니다.
+   - GitHub Releases `latest` API의 태그와 현재 버전(`CurrentVersion = "1.5.0"`)을 비교합니다.
 2. **다운로드 및 무결성 확인**
    - 새 버전이 있으면 실행 파일을 다운로드한 뒤 **PE `MZ` 헤더**와 **파일 크기(`> 10,240 bytes`)**를 확인해 손상되거나 잘못된 파일 교체를 방지합니다.
 3. **위젯 내 진행 안내 UI**

@@ -19,7 +19,7 @@ namespace GPTResetWidget
 
     public static class GitUpdater
     {
-        public const string CurrentVersion = "1.4.2";
+        public const string CurrentVersion = "1.5.0";
         private const string LatestReleaseApiUrl = "https://api.github.com/repos/Honeybear-KR/GPTResetWiget/releases/latest";
         private const string UserAgent = "GPTResetWidget/" + CurrentVersion;
         private const int TimeoutMs = 15000;
