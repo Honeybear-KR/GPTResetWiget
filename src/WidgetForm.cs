@@ -11,7 +11,7 @@ namespace GPTResetWidget
 {
     public sealed class WidgetForm : Form
     {
-        private const int WidgetWidth = 236;
+        private const int WidgetWidth = 268;
         private const int WidgetHeight = 96;
         private const int CornerRadius = 14;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -343,10 +343,12 @@ namespace GPTResetWidget
                 {
                     _lastNotifiedScheduledUtc = fresh.ScheduledResetUtc.Value;
                     string kstStr = ScheduleParser.ToKst(fresh.ScheduledResetUtc.Value).ToString("MM/dd HH:mm");
+                    string title = fresh.IsLikelySchedule ? "Codex 예정 리셋 (가능성 높음)" : "Codex 예정 리셋 공지";
+                    string prefix = fresh.IsApproximateSchedule ? "약 " : "";
                     _trayIcon.ShowBalloonTip(
                         5000,
-                        "Codex 예정 리셋 공지",
-                        "예정 시각: " + kstStr + " KST",
+                        title,
+                        "예정 시각: " + prefix + kstStr + " KST" + (fresh.IsLikelySchedule ? " (가능성 높음)" : ""),
                         ToolTipIcon.Info);
                 }
             }
@@ -370,11 +372,12 @@ namespace GPTResetWidget
             {
                 string kindLabel = string.IsNullOrEmpty(_state.ScheduledSourceKind) ? "공지" : _state.ScheduledSourceKind;
                 string approxPrefix = _state.IsApproximateSchedule ? "약 " : "";
-                tip += "예정 시각: " + approxPrefix + ScheduleParser.ToKst(_state.ScheduledResetUtc.Value).ToString("yyyy-MM-dd HH:mm") + " KST [" + kindLabel + "]\n";
+                string likelySuffix = _state.IsLikelySchedule ? " (가능성 높음)" : "";
+                tip += "예정 시각: " + approxPrefix + ScheduleParser.ToKst(_state.ScheduledResetUtc.Value).ToString("yyyy-MM-dd HH:mm") + " KST" + likelySuffix + " [" + kindLabel + "]\n";
                 if (_state.IsApproximateSchedule)
                     tip += "정규화: 시각 미지정 공지 → 미국 태평양(PT) 오후 기준 추정\n";
                 if (!string.IsNullOrWhiteSpace(_state.VerificationSummary))
-                    tip += "진위 판정: " + _state.VerificationSummary + "\n";
+                    tip += "독자 검증: " + _state.VerificationSummary + "\n";
                 if (_state.ScheduledPostUtc.HasValue)
                 {
                     string tzLabel = string.IsNullOrEmpty(_state.ScheduledSourceTz) ? "UTC" : _state.ScheduledSourceTz;
@@ -384,6 +387,8 @@ namespace GPTResetWidget
             else
             {
                 tip += "상태: 최근 1주일 이내 예정된 리셋 없음\n";
+                if (!string.IsNullOrWhiteSpace(_state.SuppressionSummary))
+                    tip += "차단 사유: " + _state.SuppressionSummary + "\n";
             }
             if (_state.LastResetUtc.HasValue)
             {
@@ -412,7 +417,9 @@ namespace GPTResetWidget
             if (_state.ScheduledResetUtc.HasValue && _state.ScheduledResetUtc.Value > DateTime.UtcNow)
             {
                 TimeSpan rem = _state.ScheduledResetUtc.Value - DateTime.UtcNow;
-                trayText = "Codex Reset: " + FormatCountdown(rem) + " 남음";
+                string prefix = _state.IsApproximateSchedule ? "~" : "";
+                string suffix = _state.IsLikelySchedule ? " (가능성 높음)" : "";
+                trayText = "Codex Reset: " + prefix + FormatCountdown(rem) + " 남음" + suffix;
             }
             else if (_state.Prob24h.HasValue)
             {
@@ -569,8 +576,8 @@ namespace GPTResetWidget
             if (hasSchedule)
             {
                 if (_state.IsManualSchedule) return "수동 예정";
-                if (_state.IsApproximateSchedule)
-                    return _state.ScheduledSourceKind == "답변" ? "답변 예고" : "예정(추정)";
+                if (_state.IsLikelySchedule)
+                    return "예정(가능성 높음)";
                 return _state.ScheduledSourceKind == "답변" ? "답변 확정" : "예정 리셋";
             }
 

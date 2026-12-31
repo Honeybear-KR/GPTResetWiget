@@ -10,15 +10,47 @@ namespace GPTResetWidget
 {
     /// <summary>
     /// codex-reset.com 공개 API + tiboreset.com/X-posts 텍스트 미러를 통합 조회합니다.
-    /// 수집 → 작성자/진위 검증(PostVerifier) → 원본 작성 시각 기준 정규화(ScheduleParser) →
-    /// 기완료/만료/7일 초과 필터링 파이프라인을 거칩니다.
+    /// 레퍼런스 사이트의 분류나 타임스탬프를 100% 신뢰하지 않고,
+    /// 1) 원본 작성 시각 검증 (updated_at/날짜단독 폴백 차단)
+    /// 2) PostVerifier 독자 진위 판별 + 최신 부인/휴식 선언 전역 수집
+    /// 3) ScheduleParser 시간 정규화 + 기완료/만료/전역 부인 무효화
+    /// 4) 확정(ConfirmedCommitment) vs 모호(Likely / 가능성 높음) 분리 채택
+    /// 파이프라인으로 최종 상태를 산출합니다.
     /// </summary>
     public static class ApiClient
     {
         private const string BaseUrl = "https://codex-reset.com";
         private const string XPostsMirrorUrl = "https://tiboreset.com/X-posts";
-        private const string UserAgent = "GPTResetWidget/1.3 (+local Windows desktop widget)";
+        private const string UserAgent = "GPTResetWidget/1.5 (+local Windows desktop widget)";
         private const int TimeoutMs = 12000;
+
+        private sealed class CandidateEntry
+        {
+            public ParsedSchedule Schedule;
+            public string Headline;
+            public string Url;
+        }
+
+        private sealed class ScanContext
+        {
+            public DateTime? LastResetUtc;
+            public DateTime NowUtc;
+            public List<CandidateEntry> Candidates = new List<CandidateEntry>();
+            public DateTime? LatestSuppressionUtc;
+            public string LatestSuppressionReason = "";
+            public int ExpiredCount;
+            public int RejectedCount;
+            public int ScannedCount;
+
+            public void RecordSuppression(DateTime postUtc, string reason)
+            {
+                if (!LatestSuppressionUtc.HasValue || postUtc > LatestSuppressionUtc.Value)
+                {
+                    LatestSuppressionUtc = postUtc;
+                    LatestSuppressionReason = reason ?? "";
+                }
+            }
+        }
 
         private static readonly Regex HtmlScriptStyleRegex = new Regex(
             @"<(script|style)[^>]*>.*?</\1>",
@@ -51,6 +83,10 @@ namespace GPTResetWidget
         private static readonly Regex MirrorTimeTzRegex = new Regex(
             @"\b(\d{1,2}):(\d{2})\s*(PST|PDT|PT|EST|EDT|UTC|GMT|KST|JST)\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex DateOnlyIsoRegex = new Regex(
+            @"^\d{4}-\d{2}-\d{2}$",
+            RegexOptions.Compiled);
 
         public static ResetState FetchLatest(DateTime? manualResetUtc, int pollIntervalSeconds)
         {
@@ -88,7 +124,7 @@ namespace GPTResetWidget
                 }
 
                 state.Confidence = MiniJson.GetString(forecast, "confidence") ?? "";
-                DateTime? fLastReset = MiniJson.ParseIsoUtc(MiniJson.GetString(forecast, "last_reset_at"), true);
+                DateTime? fLastReset = ParseStrictPostTimestamp(MiniJson.GetString(forecast, "last_reset_at"));
                 if (fLastReset.HasValue)
                     state.LastResetUtc = fLastReset.Value;
             }
@@ -104,7 +140,7 @@ namespace GPTResetWidget
                         if (ev == null) continue;
 
                         string announcementState = MiniJson.GetString(ev, "announcement_state") ?? "";
-                        DateTime? announcedAt = MiniJson.ParseIsoUtc(MiniJson.GetString(ev, "announced_at"), true);
+                        DateTime? announcedAt = ParseStrictPostTimestamp(MiniJson.GetString(ev, "announced_at"));
                         string url = MiniJson.GetString(ev, "url");
 
                         if (announcementState.Equals("announced", StringComparison.OrdinalIgnoreCase) && announcedAt.HasValue)
@@ -119,22 +155,18 @@ namespace GPTResetWidget
                 }
             }
 
-            // 3) 예정 공지/답변/리트윗 후보 수집 + 진위 검증 + 시간 정규화
-            ParsedSchedule bestSchedule = null;
-            string bestHeadline = null;
-            string bestUrl = null;
-            int expiredCount = 0;
-            int rejectedCount = 0;
-            int scannedCount = 0;
+            // 3) 1차 패스: 모든 소스에서 후보 일정 + 최신 부인/중단 선언 수집
+            var ctx = new ScanContext
+            {
+                LastResetUtc = state.LastResetUtc,
+                NowUtc = nowUtc
+            };
 
             if (forecast != null)
             {
-                TryInspectSignal(GetValue(forecast, "official_signal"), "공지", state.LastResetUtc, nowUtc,
-                    ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
-                TryInspectSignal(GetValue(forecast, "latest_alert"), "공지", state.LastResetUtc, nowUtc,
-                    ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
-                TryInspectSignal(GetValue(forecast, "tease_signal"), "답변", state.LastResetUtc, nowUtc,
-                    ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
+                TryInspectSignal(GetValue(forecast, "official_signal"), "공지", false, ctx);
+                TryInspectSignal(GetValue(forecast, "latest_alert"), "공지", false, ctx);
+                TryInspectSignal(GetValue(forecast, "tease_signal"), "티징", true, ctx);
             }
 
             if (timeline != null)
@@ -146,28 +178,14 @@ namespace GPTResetWidget
                     {
                         Dictionary<string, object> ev = MiniJson.AsDict(item);
                         if (ev == null) continue;
-
-                        InspectPostDictionary(ev, "공지", state.LastResetUtc, nowUtc,
-                            ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
+                        InspectPostDictionary(ev, "공지", ctx);
                     }
                 }
             }
 
             if (feed != null)
             {
-                string headline = MiniJson.GetString(feed, "headline")
-                    ?? MiniJson.GetString(feed, "signal")
-                    ?? MiniJson.GetString(feed, "summary");
-
-                DateTime? feedTime = MiniJson.ParseIsoUtc(
-                    MiniJson.GetString(feed, "updated_at")
-                    ?? MiniJson.GetString(feed, "fetched_at")
-                    ?? MiniJson.GetString(feed, "checked_at"), true);
-
-                TryInspectText(headline, null, feedTime, null, DetectSourceKind(headline, null, "공지"),
-                    state.LastResetUtc, nowUtc,
-                    ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
-
+                // 주의: feed 최상위 headline은 updated_at/fetched_at을 원본 작성 시각으로 폴백하지 않음
                 string[] listKeys = { "posts", "items", "entries", "feed", "replies", "reposts", "retweets", "quotes", "recent" };
                 foreach (string key in listKeys)
                 {
@@ -185,8 +203,7 @@ namespace GPTResetWidget
                         Dictionary<string, object> post = MiniJson.AsDict(pObj);
                         if (post == null) continue;
 
-                        InspectPostDictionary(post, defaultKind, state.LastResetUtc, nowUtc,
-                            ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
+                        InspectPostDictionary(post, defaultKind, ctx);
                     }
                 }
             }
@@ -194,31 +211,37 @@ namespace GPTResetWidget
             // 4) tiboreset.com/X-posts 미러 파싱 (<time datetime> 및 상태 링크 보존)
             if (!string.IsNullOrEmpty(mirrorHtml))
             {
-                InspectXPostsMirrorHtml(mirrorHtml, state.LastResetUtc, nowUtc,
-                    ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
+                InspectXPostsMirrorHtml(mirrorHtml, ctx);
             }
 
-            state.FilteredExpiredCount = expiredCount;
-            state.FilteredRejectedCount = rejectedCount;
-            state.ScannedPostsCount = scannedCount;
+            // 5) 2차 패스: 최신 전역 부인/휴식 선언으로 무효화된 후보 제거 후 최적 후보 선택
+            string suppressionNote;
+            CandidateEntry best = SelectBestCandidate(ctx, out suppressionNote);
 
-            if (bestSchedule != null)
+            state.FilteredExpiredCount = ctx.ExpiredCount;
+            state.FilteredRejectedCount = ctx.RejectedCount;
+            state.ScannedPostsCount = ctx.ScannedCount;
+            state.SuppressionSummary = suppressionNote;
+
+            if (best != null && best.Schedule != null)
             {
-                state.ScheduledResetUtc = bestSchedule.TargetUtc;
-                state.ScheduledPostUtc = bestSchedule.PostUtc;
-                state.ScheduledSourceTz = bestSchedule.SourceTimeZone;
-                state.ScheduledSourceKind = string.IsNullOrEmpty(bestSchedule.SourceKind) ? "공지" : bestSchedule.SourceKind;
-                state.IsApproximateSchedule = bestSchedule.Precision == SchedulePrecision.Approximate;
-                state.VerificationSummary = bestSchedule.VerificationReason ?? "";
+                state.ScheduledResetUtc = best.Schedule.TargetUtc;
+                state.ScheduledPostUtc = best.Schedule.PostUtc;
+                state.ScheduledSourceTz = best.Schedule.SourceTimeZone;
+                state.ScheduledSourceKind = string.IsNullOrEmpty(best.Schedule.SourceKind) ? "공지" : best.Schedule.SourceKind;
+                state.IsApproximateSchedule = best.Schedule.Precision == SchedulePrecision.Approximate;
+                state.IsLikelySchedule = best.Schedule.ConfidenceLevel == VerificationLevel.Likely;
+                state.VerificationSummary = best.Schedule.VerificationReason ?? "";
                 state.Status = WidgetStatusKind.Scheduled;
-                state.Headline = !string.IsNullOrEmpty(bestHeadline) ? TrimLine(bestHeadline, 64) : "예정된 리셋 공지";
-                if (!string.IsNullOrEmpty(bestUrl)) state.SourceUrl = bestUrl;
+                state.Headline = !string.IsNullOrEmpty(best.Headline) ? TrimLine(best.Headline, 64) : "예정된 리셋 공지";
+                if (!string.IsNullOrEmpty(best.Url)) state.SourceUrl = best.Url;
             }
             else
             {
                 state.ScheduledResetUtc = null;
                 state.ScheduledSourceKind = "";
                 state.IsApproximateSchedule = false;
+                state.IsLikelySchedule = false;
                 state.VerificationSummary = "";
                 state.Status = WidgetStatusKind.Idle;
                 state.Headline = "예정된 리셋 없음";
@@ -228,29 +251,87 @@ namespace GPTResetWidget
             return state;
         }
 
+        private static CandidateEntry SelectBestCandidate(ScanContext ctx, out string suppressionNote)
+        {
+            suppressionNote = "";
+            CandidateEntry best = null;
+
+            foreach (CandidateEntry entry in ctx.Candidates)
+            {
+                if (entry == null || entry.Schedule == null) continue;
+
+                // 최신 부인/중단 선언("Not today", "Last one for a bit" 등)보다 이전 또는 동시점의 후보는 무효화
+                if (ctx.LatestSuppressionUtc.HasValue &&
+                    entry.Schedule.PostUtc <= ctx.LatestSuppressionUtc.Value.AddMinutes(2))
+                {
+                    ctx.RejectedCount++;
+                    suppressionNote = ctx.LatestSuppressionReason;
+                    continue;
+                }
+
+                if (IsBetterCandidate(entry.Schedule, best == null ? null : best.Schedule))
+                {
+                    best = entry;
+                }
+            }
+
+            return best;
+        }
+
+        private static bool IsBetterCandidate(ParsedSchedule candidate, ParsedSchedule current)
+        {
+            if (current == null) return true;
+
+            // 1순위: 확정(ConfirmedCommitment) > 가능성 높음(Likely)
+            if (candidate.ConfidenceLevel != current.ConfidenceLevel)
+                return candidate.ConfidenceLevel == VerificationLevel.ConfirmedCommitment;
+
+            // 2순위: 같은 날짜권(24시간 이내)이라면 Approximate보다 Exact 우선
+            if (Math.Abs((candidate.TargetUtc - current.TargetUtc).TotalHours) <= 24)
+            {
+                if (candidate.Precision == SchedulePrecision.Exact && current.Precision == SchedulePrecision.Approximate)
+                    return true;
+                if (candidate.Precision == SchedulePrecision.Approximate && current.Precision == SchedulePrecision.Exact)
+                    return false;
+            }
+
+            // 3순위: 더 가까운 예정 시각, 동률이면 더 최신 공지
+            return candidate.TargetUtc < current.TargetUtc ||
+                   (candidate.TargetUtc == current.TargetUtc && candidate.PostUtc > current.PostUtc);
+        }
+
+        /// <summary>
+        /// 원본 포스트 작성 시각만 엄격하게 파싱합니다.
+        /// 날짜 단독("2026-12-30")이나 null은 UTC/PST 날짜 밀림을 유발하므로 거부합니다.
+        /// </summary>
+        public static DateTime? ParseStrictPostTimestamp(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return null;
+
+            string trimmed = raw.Trim();
+            if (DateOnlyIsoRegex.IsMatch(trimmed))
+                return null;
+
+            return MiniJson.ParseIsoUtc(trimmed, true);
+        }
+
         private static void InspectPostDictionary(
             Dictionary<string, object> post,
             string fallbackKind,
-            DateTime? lastResetUtc,
-            DateTime nowUtc,
-            ref ParsedSchedule bestSchedule,
-            ref string bestHeadline,
-            ref string bestUrl,
-            ref int expiredCount,
-            ref int rejectedCount,
-            ref int scannedCount)
+            ScanContext ctx)
         {
             string author = MiniJson.GetString(post, "author")
                 ?? MiniJson.GetString(post, "username")
                 ?? MiniJson.GetString(post, "handle")
                 ?? MiniJson.GetString(post, "screen_name");
 
-            DateTime? createdAt = MiniJson.ParseIsoUtc(
+            // updated_at / fetched_at은 원본 작성 시각이 아니므로 절대 폴백하지 않음
+            DateTime? createdAt = ParseStrictPostTimestamp(
                 MiniJson.GetString(post, "created_at")
                 ?? MiniJson.GetString(post, "posted_at")
                 ?? MiniJson.GetString(post, "published_at")
-                ?? MiniJson.GetString(post, "announced_at")
-                ?? MiniJson.GetString(post, "updated_at"), true);
+                ?? MiniJson.GetString(post, "announced_at"));
 
             string postUrl = MiniJson.GetString(post, "url") ?? MiniJson.GetString(post, "source_url");
             string mainText = MiniJson.GetString(post, "text")
@@ -263,8 +344,7 @@ namespace GPTResetWidget
             string detectedKind = DetectSourceKind(mainText, post, fallbackKind);
             if (!string.IsNullOrWhiteSpace(mainText))
             {
-                TryInspectText(mainText, author, createdAt, postUrl, detectedKind, lastResetUtc, nowUtc,
-                    ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
+                TryInspectText(mainText, author, createdAt, postUrl, detectedKind, false, ctx);
             }
 
             // 답변/인용 텍스트 필드 추가 검사
@@ -274,8 +354,7 @@ namespace GPTResetWidget
                 string extra = MiniJson.GetString(post, key);
                 if (string.IsNullOrWhiteSpace(extra)) continue;
                 string kind = key.Contains("reply") ? "답변" : "리트윗/인용";
-                TryInspectText(extra, author, createdAt, postUrl, kind, lastResetUtc, nowUtc,
-                    ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
+                TryInspectText(extra, author, createdAt, postUrl, kind, false, ctx);
             }
 
             // 중첩된 quoted_status / retweeted_status / quote 객체 검사 (1단계)
@@ -288,14 +367,13 @@ namespace GPTResetWidget
                 string nestedText = MiniJson.GetString(nested, "text")
                     ?? MiniJson.GetString(nested, "summary")
                     ?? MiniJson.GetString(nested, "body");
-                DateTime? nestedAt = MiniJson.ParseIsoUtc(
+                DateTime? nestedAt = ParseStrictPostTimestamp(
                     MiniJson.GetString(nested, "created_at")
                     ?? MiniJson.GetString(nested, "posted_at")
-                    ?? MiniJson.GetString(nested, "announced_at"), true) ?? createdAt;
+                    ?? MiniJson.GetString(nested, "announced_at")) ?? createdAt;
                 string nestedUrl = MiniJson.GetString(nested, "url") ?? postUrl;
 
-                TryInspectText(nestedText, author, nestedAt, nestedUrl, "리트윗/인용", lastResetUtc, nowUtc,
-                    ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
+                TryInspectText(nestedText, author, nestedAt, nestedUrl, "리트윗/인용", true, ctx);
             }
         }
 
@@ -303,21 +381,11 @@ namespace GPTResetWidget
         /// tiboreset.com/X-posts 미러에서 <time datetime="...">, x.com/thsottiaux/status 링크,
         /// 날짜 헤더(Today/Yesterday/YYYY-MM-DD), "HH:MM PST/UTC"를 모두 보존해 파싱합니다.
         /// </summary>
-        private static void InspectXPostsMirrorHtml(
-            string html,
-            DateTime? lastResetUtc,
-            DateTime nowUtc,
-            ref ParsedSchedule bestSchedule,
-            ref string bestHeadline,
-            ref string bestUrl,
-            ref int expiredCount,
-            ref int rejectedCount,
-            ref int scannedCount)
+        private static void InspectXPostsMirrorHtml(string html, ScanContext ctx)
         {
             try
             {
                 string work = HtmlScriptStyleRegex.Replace(html, " ");
-                // 태그 제거 전에 ISO 타임스탬프와 X 상태 URL을 마커로 보존
                 work = TimeTagDatetimeRegex.Replace(work, "\n[[ISO:$1]] ");
                 work = StatusHrefRegex.Replace(work, " [[URL:$1]] ");
                 work = Regex.Replace(work, @"</?(?:p|div|li|article|section|h[1-6]|br|tr)[^>]*>", "\n", RegexOptions.IgnoreCase);
@@ -325,8 +393,8 @@ namespace GPTResetWidget
                 work = WebUtility.HtmlDecode(work);
 
                 string[] rawLines = work.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                TimeSpan ptOffset = ScheduleParser.GetTimeZoneOffset("PT", nowUtc);
-                DateTime todayPt = (nowUtc + ptOffset).Date;
+                TimeSpan ptOffset = ScheduleParser.GetTimeZoneOffset("PT", ctx.NowUtc);
+                DateTime todayPt = (ctx.NowUtc + ptOffset).Date;
 
                 DateTime? currentDay = todayPt;
                 DateTime? activePostUtc = null;
@@ -340,7 +408,6 @@ namespace GPTResetWidget
                     string line = Regex.Replace(rawLines[i], @"\s+", " ").Trim();
                     if (line.Length == 0) continue;
 
-                    // URL 마커 추출
                     Match um = UrlMarkerRegex.Match(line);
                     string lineUrl = null;
                     if (um.Success)
@@ -349,18 +416,15 @@ namespace GPTResetWidget
                         line = UrlMarkerRegex.Replace(line, " ").Trim();
                     }
 
-                    // ISO 타임스탬프 마커 감지 (가장 정확한 포스트 경계)
                     Match im = IsoMarkerRegex.Match(line);
                     if (im.Success)
                     {
-                        DateTime? isoUtc = MiniJson.ParseIsoUtc(im.Groups[1].Value, true);
+                        DateTime? isoUtc = ParseStrictPostTimestamp(im.Groups[1].Value);
                         line = IsoMarkerRegex.Replace(line, " ").Trim();
 
                         if (isoUtc.HasValue)
                         {
-                            FlushMirrorEntry(ref activePostUtc, activeText, activeKind, activeUrl, ref parsedEntries,
-                                lastResetUtc, nowUtc, ref bestSchedule, ref bestHeadline, ref bestUrl,
-                                ref expiredCount, ref rejectedCount, ref scannedCount);
+                            FlushMirrorEntry(ref activePostUtc, activeText, activeKind, activeUrl, ref parsedEntries, ctx);
 
                             activePostUtc = isoUtc.Value;
                             activeKind = "공지";
@@ -374,7 +438,6 @@ namespace GPTResetWidget
                         }
                     }
 
-                    // 날짜 헤더 갱신 ("Today", "Yesterday", "2026-12-29", "Dec 29, 2026")
                     if (line.Equals("Today", StringComparison.OrdinalIgnoreCase))
                     {
                         currentDay = todayPt;
@@ -396,7 +459,6 @@ namespace GPTResetWidget
                         }
                     }
 
-                    // "Tibo @thsottiaux 11:39 PST" 형식의 포스트 헤더 감지
                     Match tm = MirrorTimeTzRegex.Match(line);
                     bool startsWithPostHeader = tm.Success && (
                         line.IndexOf("@thsottiaux", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -405,9 +467,7 @@ namespace GPTResetWidget
 
                     if (startsWithPostHeader)
                     {
-                        FlushMirrorEntry(ref activePostUtc, activeText, activeKind, activeUrl, ref parsedEntries,
-                            lastResetUtc, nowUtc, ref bestSchedule, ref bestHeadline, ref bestUrl,
-                            ref expiredCount, ref rejectedCount, ref scannedCount);
+                        FlushMirrorEntry(ref activePostUtc, activeText, activeKind, activeUrl, ref parsedEntries, ctx);
 
                         activeKind = "공지";
                         activeUrl = !string.IsNullOrEmpty(lineUrl) ? lineUrl : XPostsMirrorUrl;
@@ -448,9 +508,7 @@ namespace GPTResetWidget
                         if (line.Equals("View on X", StringComparison.OrdinalIgnoreCase) ||
                             line.StartsWith("View on X ", StringComparison.OrdinalIgnoreCase))
                         {
-                            FlushMirrorEntry(ref activePostUtc, activeText, activeKind, activeUrl, ref parsedEntries,
-                                lastResetUtc, nowUtc, ref bestSchedule, ref bestHeadline, ref bestUrl,
-                                ref expiredCount, ref rejectedCount, ref scannedCount);
+                            FlushMirrorEntry(ref activePostUtc, activeText, activeKind, activeUrl, ref parsedEntries, ctx);
                             continue;
                         }
 
@@ -459,9 +517,7 @@ namespace GPTResetWidget
                     }
                 }
 
-                FlushMirrorEntry(ref activePostUtc, activeText, activeKind, activeUrl, ref parsedEntries,
-                    lastResetUtc, nowUtc, ref bestSchedule, ref bestHeadline, ref bestUrl,
-                    ref expiredCount, ref rejectedCount, ref scannedCount);
+                FlushMirrorEntry(ref activePostUtc, activeText, activeKind, activeUrl, ref parsedEntries, ctx);
             }
             catch
             {
@@ -475,21 +531,12 @@ namespace GPTResetWidget
             string activeKind,
             string activeUrl,
             ref int parsedEntries,
-            DateTime? lastResetUtc,
-            DateTime nowUtc,
-            ref ParsedSchedule bestSchedule,
-            ref string bestHeadline,
-            ref string bestUrl,
-            ref int expiredCount,
-            ref int rejectedCount,
-            ref int scannedCount)
+            ScanContext ctx)
         {
             if (activePostUtc.HasValue && activeText.Length > 0 && parsedEntries < 35)
             {
                 parsedEntries++;
-                TryInspectText(activeText.ToString(), "thsottiaux", activePostUtc, activeUrl, activeKind,
-                    lastResetUtc, nowUtc,
-                    ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
+                TryInspectText(activeText.ToString(), "thsottiaux", activePostUtc, activeUrl, activeKind, false, ctx);
             }
             activePostUtc = null;
             activeText.Clear();
@@ -542,6 +589,7 @@ namespace GPTResetWidget
                 state.ScheduledSourceTz = "KST";
                 state.ScheduledSourceKind = "수동";
                 state.IsApproximateSchedule = false;
+                state.IsLikelySchedule = false;
                 state.VerificationSummary = "사용자 수동 지정";
                 state.IsManualSchedule = true;
                 state.Status = WidgetStatusKind.Scheduled;
@@ -552,24 +600,18 @@ namespace GPTResetWidget
         private static void TryInspectSignal(
             object raw,
             string fallbackKind,
-            DateTime? lastResetUtc,
-            DateTime nowUtc,
-            ref ParsedSchedule bestSchedule,
-            ref string bestHeadline,
-            ref string bestUrl,
-            ref int expiredCount,
-            ref int rejectedCount,
-            ref int scannedCount)
+            bool isTeaseSignal,
+            ScanContext ctx)
         {
             Dictionary<string, object> dict = MiniJson.AsDict(raw);
             if (dict == null) return;
 
             string author = MiniJson.GetString(dict, "author") ?? MiniJson.GetString(dict, "username");
-            DateTime? postUtc = MiniJson.ParseIsoUtc(
+            // updated_at은 원본 공지 시각이 아니므로 폴백하지 않음
+            DateTime? postUtc = ParseStrictPostTimestamp(
                 MiniJson.GetString(dict, "announced_at")
                 ?? MiniJson.GetString(dict, "created_at")
-                ?? MiniJson.GetString(dict, "posted_at")
-                ?? MiniJson.GetString(dict, "updated_at"), true);
+                ?? MiniJson.GetString(dict, "posted_at"));
 
             string url = MiniJson.GetString(dict, "url") ?? MiniJson.GetString(dict, "source_url");
             string text = MiniJson.GetString(dict, "summary")
@@ -580,42 +622,77 @@ namespace GPTResetWidget
 
             string kind = DetectSourceKind(text, dict, fallbackKind);
 
-            string[] timeKeys = { "target_at", "scheduled_at", "eta", "expected_at", "reset_at", "window_end" };
+            // 원문 부인/중단 선언 감지
+            string suppressReason;
+            if (postUtc.HasValue && !string.IsNullOrWhiteSpace(text) &&
+                PostVerifier.TryDetectGlobalSuppression(text, author, out suppressReason))
+            {
+                ctx.RecordSuppression(postUtc.Value, suppressReason);
+            }
+
+            // 독자 검증 원칙: API가 제공한 타임스탬프라도 원문 텍스트 검증을 반드시 통과해야 채택
+            // (window_end는 예측 구간 종료 시각이므로 예정 리셋 시각에서 제외)
+            VerificationResult vr = !string.IsNullOrWhiteSpace(text)
+                ? PostVerifier.Verify(text, author)
+                : null;
+
+            string[] timeKeys = { "target_at", "scheduled_at", "reset_at", "eta", "expected_at" };
             foreach (string key in timeKeys)
             {
-                DateTime? explicitUtc = MiniJson.ParseIsoUtc(MiniJson.GetString(dict, key), false);
+                DateTime? explicitUtc = ParseStrictPostTimestamp(MiniJson.GetString(dict, key));
                 if (!explicitUtc.HasValue) continue;
 
-                scannedCount++;
-                if (explicitUtc.Value <= nowUtc)
+                ctx.ScannedCount++;
+                if (explicitUtc.Value <= ctx.NowUtc)
                 {
-                    expiredCount++;
+                    ctx.ExpiredCount++;
                     continue;
                 }
-                if (explicitUtc.Value > nowUtc.AddDays(7))
+                if (explicitUtc.Value > ctx.NowUtc.AddDays(7))
                     continue;
 
-                if (IsAlreadyFulfilled(postUtc, explicitUtc.Value, lastResetUtc))
+                // 원문이 없거나 진위 검증에서 탈락한 API 타임스탬프는 레퍼런스 사이트 오탐 방지를 위해 차단
+                if (vr == null || vr.Level == VerificationLevel.Rejected)
                 {
-                    expiredCount++;
+                    ctx.RejectedCount++;
                     continue;
                 }
+
+                if (postUtc.HasValue && IsAlreadyFulfilled(postUtc, explicitUtc.Value, SchedulePrecision.Exact, ctx.LastResetUtc))
+                {
+                    ctx.ExpiredCount++;
+                    continue;
+                }
+
+                // tease_signal, eta/expected_at, 또는 원문이 Likely 수준이면 '가능성 높음'으로 강등
+                bool isWeakKey = key == "eta" || key == "expected_at";
+                VerificationLevel level = (isTeaseSignal || isWeakKey || vr.Level == VerificationLevel.Likely)
+                    ? VerificationLevel.Likely
+                    : VerificationLevel.ConfirmedCommitment;
 
                 var explicitSchedule = new ParsedSchedule
                 {
                     TargetUtc = explicitUtc.Value,
-                    PostUtc = postUtc ?? nowUtc,
+                    PostUtc = postUtc ?? ctx.NowUtc,
                     SourceTimeZone = "UTC",
-                    MatchedRule = "explicit-" + key,
+                    MatchedRule = "api-" + key,
                     SourceKind = kind,
-                    Precision = SchedulePrecision.Exact,
-                    VerificationReason = "API 공식 타임스탬프 확인"
+                    Precision = isWeakKey ? SchedulePrecision.Approximate : SchedulePrecision.Exact,
+                    ConfidenceLevel = level,
+                    VerificationReason = level == VerificationLevel.ConfirmedCommitment
+                        ? "원문 확정 + API 시각 교차 확인"
+                        : "원문·API 교차 확인 (모호함 잔존 → 가능성 높음)"
                 };
-                ConsiderCandidate(explicitSchedule, text, url, ref bestSchedule, ref bestHeadline, ref bestUrl);
+
+                ctx.Candidates.Add(new CandidateEntry
+                {
+                    Schedule = explicitSchedule,
+                    Headline = vr.NormalizedText,
+                    Url = url
+                });
             }
 
-            TryInspectText(text, author, postUtc, url, kind, lastResetUtc, nowUtc,
-                ref bestSchedule, ref bestHeadline, ref bestUrl, ref expiredCount, ref rejectedCount, ref scannedCount);
+            TryInspectText(text, author, postUtc, url, kind, isTeaseSignal, ctx);
         }
 
         private static void TryInspectText(
@@ -624,104 +701,81 @@ namespace GPTResetWidget
             DateTime? postUtc,
             string url,
             string sourceKind,
-            DateTime? lastResetUtc,
-            DateTime nowUtc,
-            ref ParsedSchedule bestSchedule,
-            ref string bestHeadline,
-            ref string bestUrl,
-            ref int expiredCount,
-            ref int rejectedCount,
-            ref int scannedCount)
+            bool forceLikely,
+            ScanContext ctx)
         {
             if (string.IsNullOrWhiteSpace(text) || !postUtc.HasValue)
                 return;
 
-            scannedCount++;
+            ctx.ScannedCount++;
 
-            // 1단계: 작성자·문구 진위 검증 및 텍스트 정규화
-            VerificationResult vr = PostVerifier.Verify(text, authorHandle);
-            if (vr.Level != VerificationLevel.ConfirmedCommitment)
+            // 0단계: @thsottiaux의 최신 부인/중단 선언 기록 ("Not today", "Last one for a bit" 등)
+            string suppressReason;
+            if (PostVerifier.TryDetectGlobalSuppression(text, authorHandle, out suppressReason))
             {
-                rejectedCount++;
+                ctx.RecordSuppression(postUtc.Value, suppressReason);
+            }
+
+            // 1단계: 작성자·문구 독자 진위 검증 및 텍스트 정규화
+            VerificationResult vr = PostVerifier.Verify(text, authorHandle);
+            if (vr.Level == VerificationLevel.Rejected)
+            {
+                ctx.RejectedCount++;
                 return;
             }
 
             // 2단계: 원본 작성 시각 기준 시간 추출 및 정규화
             bool wasExpired;
-            ParsedSchedule parsed = ScheduleParser.TryParseScheduled(vr.NormalizedText, postUtc.Value, nowUtc, out wasExpired);
+            ParsedSchedule parsed = ScheduleParser.TryParseScheduled(vr.NormalizedText, postUtc.Value, ctx.NowUtc, out wasExpired);
             if (parsed == null)
             {
-                if (wasExpired) expiredCount++;
+                if (wasExpired) ctx.ExpiredCount++;
                 return;
             }
 
             parsed.SourceKind = sourceKind;
-            parsed.VerificationReason = vr.Reason;
+
+            // 최종 신뢰도 판정:
+            // - 시각 미지정(Approximate), 티징/인용(forceLikely), 또는 완화된 표현(Likely)은 모두 Likely(가능성 높음)
+            bool hasAmbiguity = forceLikely
+                || vr.Level == VerificationLevel.Likely
+                || parsed.Precision == SchedulePrecision.Approximate
+                || sourceKind == "리트윗/인용";
+
+            parsed.ConfidenceLevel = hasAmbiguity
+                ? VerificationLevel.Likely
+                : VerificationLevel.ConfirmedCommitment;
+
+            parsed.VerificationReason = hasAmbiguity
+                ? (vr.Reason + " · 시각/맥락 모호 → 가능성 높음")
+                : vr.Reason;
 
             // 3단계: 공지 이후 이미 완료된 리셋인지 확인
-            if (IsAlreadyFulfilled(parsed.PostUtc, parsed.TargetUtc, lastResetUtc))
+            if (IsAlreadyFulfilled(parsed.PostUtc, parsed.TargetUtc, parsed.Precision, ctx.LastResetUtc))
             {
-                expiredCount++;
+                ctx.ExpiredCount++;
                 return;
             }
 
-            ConsiderCandidate(parsed, vr.NormalizedText, url, ref bestSchedule, ref bestHeadline, ref bestUrl);
+            ctx.Candidates.Add(new CandidateEntry
+            {
+                Schedule = parsed,
+                Headline = vr.NormalizedText,
+                Url = url
+            });
         }
 
-        private static bool IsAlreadyFulfilled(DateTime? postUtc, DateTime targetUtc, DateTime? lastResetUtc)
+        public static bool IsAlreadyFulfilled(DateTime? postUtc, DateTime targetUtc, SchedulePrecision precision, DateTime? lastResetUtc)
         {
             if (!lastResetUtc.HasValue || !postUtc.HasValue)
                 return false;
 
-            if (lastResetUtc.Value >= postUtc.Value.AddMinutes(-5) &&
-                targetUtc <= lastResetUtc.Value.AddHours(6))
-            {
-                return true;
-            }
-            return false;
-        }
+            if (lastResetUtc.Value < postUtc.Value.AddMinutes(-5))
+                return false;
 
-        private static void ConsiderCandidate(
-            ParsedSchedule candidate,
-            string headline,
-            string url,
-            ref ParsedSchedule bestSchedule,
-            ref string bestHeadline,
-            ref string bestUrl)
-        {
-            if (candidate == null) return;
-
-            if (bestSchedule == null)
-            {
-                bestSchedule = candidate;
-                bestHeadline = headline;
-                bestUrl = url;
-                return;
-            }
-
-            // 같은 날짜권(24시간 이내)이라면 Approximate보다 Exact를 우선 채택
-            if (Math.Abs((candidate.TargetUtc - bestSchedule.TargetUtc).TotalHours) <= 24)
-            {
-                if (candidate.Precision == SchedulePrecision.Exact && bestSchedule.Precision == SchedulePrecision.Approximate)
-                {
-                    bestSchedule = candidate;
-                    bestHeadline = headline;
-                    bestUrl = url;
-                    return;
-                }
-                if (candidate.Precision == SchedulePrecision.Approximate && bestSchedule.Precision == SchedulePrecision.Exact)
-                {
-                    return;
-                }
-            }
-
-            if (candidate.TargetUtc < bestSchedule.TargetUtc ||
-                (candidate.TargetUtc == bestSchedule.TargetUtc && candidate.PostUtc > bestSchedule.PostUtc))
-            {
-                bestSchedule = candidate;
-                bestHeadline = headline;
-                bestUrl = url;
-            }
+            // Exact 시각은 완료 리셋 후 6시간 이내, Approximate("tomorrow" 등)는 30시간 이내면 기완료로 판정
+            double toleranceHours = precision == SchedulePrecision.Approximate ? 30.0 : 6.0;
+            return targetUtc <= lastResetUtc.Value.AddHours(toleranceHours);
         }
 
         private static Dictionary<string, object> GetJsonObject(string relativePath)

@@ -1,56 +1,62 @@
-# 공지·댓글 진위 검증 및 시간 정규화 명세서
+# 공지·댓글 독자 검증 및 시간 정규화 명세서
 
-> 이 문서는 Tibo(`@thsottiaux`)가 다른 사용자의 글에 남긴 짧은 답변(예: `"We will reset again tomorrow"`)까지 누락 없이 감지하되, 농담·질문·타인의 요청은 걸러내기 위한 **진위 검증(Verification)**과 **시간 정규화(Normalization)** 규칙을 정의합니다.
-
----
-
-## 1. 기존 버전에서 누락된 이유
-
-예시 댓글: `@mgeorgi`의 글에 `@thsottiaux`가 남긴 답변 — `"We will reset again tomorrow"`
-
-1. **시각 미지정 표현 미지원**: 기존 파서는 `"4pm PST"`, `"in 2 hours"`처럼 **구체적 시각/시간**이 적힌 문장만 인식해 `"tomorrow"`만 있는 문장을 건너뛰었습니다.
-2. **HTML 미러 타임스탬프 손실**: `tiboreset.com/X-posts` HTML에서 태그를 일괄 제거하는 과정에서 `<time datetime="...">` 속성과 `x.com/thsottiaux/status/...` 원문 링크가 사라질 수 있었습니다.
-3. **진위 판별 계층 부재**: 댓글과 답변까지 범위를 넓히면 농담(`"How about I reset every day?"`), 부정(`"No reset today"`), 타인의 요청(`"please reset tomorrow?"`)이 섞일 수 있어 별도 검증 단계가 필요했습니다.
+> 이 문서는 Tibo(`@thsottiaux`)의 공지·답변·인용을 추적할 때 **레퍼런스 사이트의 분류나 타임스탬프를 100% 신뢰하지 않고 위젯이 독자적으로 진위를 판별**하기 위한 검증(Verification), 전역 부인 오버라이드(Global Suppression), 신뢰도 분류(`확정` vs `가능성 높음`), 시간 정규화(Normalization) 규칙을 정의합니다.
 
 ---
 
-## 2. 4단계 진위 검증 파이프라인 (`src\PostVerifier.cs`)
+## 1. 실제 오탐 사례 분석 (2026-12-31 10:31 KST 오탐)
 
-모든 공지·답변·인용 텍스트는 시간 계산 전에 아래 4단계를 통과해야 합니다.
+### 당시 실제 상황
+- **2026-12-29 09:58 KST** (`Dec 28, 4:58 PM PST`): `@mgeorgi`에게 `"We will reset again tomorrow"` 답변 (PST 기준 12월 29일 리셋 예고).
+- **2026-12-30 10:37 KST** (`Dec 29, 5:37 PM PST`): 실제 글로벌 리셋 실행 및 공지 — `"OK. We're going, will be propagated by 6pm PST. Last one for a bit..."` (당분간 마지막 리셋 명시).
+- **2026-12-31 오전** (`Dec 30 오후 PST`): `@TimJayas`에게 `"Not today, not today"` 답변으로 당일 리셋 없음을 재확인.
 
-| 단계 | 검사 항목 | 통과 조건 | 차단 예시 |
+### 오탐 발생 원인 (구버전 한계)
+1. **API 타임스탬프 무검증 채택**: `TryInspectSignal`이 `official_signal`·`latest_alert`·`tease_signal`의 `target_at`/`eta`/`window_end`를 원문 검증 없이 바로 `Exact` 확정 일정으로 채택.
+2. **`updated_at`/`fetched_at` 및 날짜 단독 문자열 폴백**: 원본 작성 시각이 비어 있거나 UTC 날짜 단독(`2026-12-30`)으로 기록된 경우 `"tomorrow"`가 하루 밀려 12월 31일로 계산되고, 기완료 필터(`+6h`)를 통과.
+3. **최신 부인/휴식 선언의 전역 무효화 부재**: `"Last one for a bit"`, `"Not today, not today"`가 해당 글 1건만 제외할 뿐 이전 예고·외부 시그널을 취소하지 못함.
+4. **단독 시간 표현 통과**: 실행 의지 표현(`Commitment`) 없이 시간 단어(`hasFutureCue`)만 있어도 확정으로 통과.
+5. **신뢰도 계층 부재**: 확정 공지와 모호한 추정 신호를 구분하는 `(가능성 높음)` 상태가 없음.
+
+---
+
+## 2. 독자 검증 파이프라인 (`src\PostVerifier.cs`, `src\ApiClient.cs`)
+
+모든 공지·답변·인용·API 시그널은 아래 단계를 거쳐 독자 판별합니다.
+
+| 단계 | 검사 항목 | 통과/처리 규칙 | 차단·강등 예시 |
 | --- | --- | --- | --- |
-| **1. 작성자 진위** | `IsTrustedAuthor` | `@thsottiaux` (또는 공식 피드) | `@mgeorgi` 등 제3자 댓글 |
+| **0. 전역 부인 감지** | `TryDetectGlobalSuppression` | `@thsottiaux`의 부인/중단 선언 시각(`LatestSuppressionUtc`) 기록 (리셋 키워드 생략 글 포함) | `"Not today, not today"`, `"Last one for a bit"`, `"No reset today"` → 이전/동시점 후보 전부 무효화 |
+| **1. 작성자·시각 검증** | `IsTrustedAuthor`, `ParseStrictPostTimestamp` | `@thsottiaux`/`tibo`/`openai`만 허용, `updated_at`/`fetched_at` 및 날짜 단독(`YYYY-MM-DD`) 차단 | 제3자 댓글, UTC 날짜 단독 기록, 사이트 갱신 시각 폴백 |
 | **2. 텍스트 정규화** | `NormalizeText` | 앞쪽 `Replying to @...`, `@멘션`, URL, 스마트 따옴표 제거 | 본문 6자 미만 |
-| **3. 부정·농담 차단** | `DenialRegex`, `JokeOrQuestionRegex` | `?` 미포함, 부정/가정/질문 패턴 미일치 | `"How about I reset...?"`, `"No reset today"`, `"maybe tomorrow"` |
-| **4. 확정 예고 확인** | `CommitmentRegex` + `ExplicitFutureCueRegex` | 미래 의지 표현 + 미래 시점 단서 동시 충족 | `"We have reset yesterday"` (과거 완료 보고) |
+| **3. 부정·농담 차단** | `GlobalSuppressionRegex`, `JokeOrQuestionRegex` | `?` 미포함, 부정/가정/질문/농담 패턴 미일치 | `"How about I reset every single day?"`, `"maybe tomorrow"` |
+| **4. 의지·모호성 판별** | `StrongCommitmentRegex`, `HedgedCommitmentRegex` | 실행 의지 없는 단순 시간 언급 차단, 완화 표현·시각 미지정·티징·인용은 `Likely`로 강등 | `"aiming for tomorrow"`, `"We will reset again tomorrow"` → **`예정(가능성 높음)`** |
+| **5. API 교차 검증** | `TryInspectSignal` | `window_end` 제외, API 타임스탬프도 원문 검증 통과 필수 (`tease_signal`/`eta`는 최대 `Likely`) | 원문 근거 없는 API 단독 `target_at`/`eta` 차단 |
 
 ---
 
-## 3. 댓글·미러 수집 정규화 (`src\ApiClient.cs`)
+## 3. 신뢰도 3단계 및 위젯 상태 표기 (`src\Models.cs`, `src\WidgetForm.cs`)
 
-`tiboreset.com/X-posts` HTML을 파싱할 때 태그를 지우기 전에 핵심 메타데이터를 마커로 보존합니다.
-
-1. `<time datetime="2026-12-29T05:21:00Z">` → `[[ISO:2026-12-29T05:21:00Z]]`로 치환해 원본 작성 시각(UTC)을 정확히 확보합니다.
-2. `href="https://x.com/thsottiaux/status/..."` → `[[URL:...]]`로 치환해 위젯 더블클릭 시 해당 답변 원문으로 바로 이동할 수 있게 합니다.
-3. `Today` / `Yesterday` / `YYYY-MM-DD` 날짜 헤더와 `HH:MM PST/UTC` 표기도 보조 기준 시각으로 함께 지원합니다.
+| 신뢰도 (`VerificationLevel`) | 판정 조건 | 위젯 배지 / 툴팁 표기 |
+| --- | --- | --- |
+| `Rejected` (차단) | 타인 글, 질문/농담, 실행 의지 없음, 원문 없는 API 시각, 최신 부인 이후 잔존 후보, 기완료/만료 | 표시 안 함 (`예정된 리셋 없음` + 툴팁에 차단 사유 표시) |
+| `Likely` (가능성 높음) | 원문 의지는 확인되나 시각 미지정(`Approximate`), 완화 표현(`aiming for`/`probably`), `tease_signal`, `리트윗/인용`, `eta`/`expected_at` | 배지 **`예정(가능성 높음)`**, 툴팁·트레이·알림에 **`(가능성 높음)`** 병기 |
+| `ConfirmedCommitment` (확정) | `@thsottiaux` 원문에서 명확한 실행 의지 + 구체적 시각(`Exact`) 확인 및 최신 부인 없음 | 배지 `예정 리셋` 또는 `답변 확정` |
 
 ---
 
-## 4. 시간 정규화 규칙 (`src\ScheduleParser.cs`)
+## 4. 시간 정규화 및 기완료 판정 규칙 (`src\ScheduleParser.cs`, `src\ApiClient.cs`)
 
-원본 포스트 작성 시각(`postUtc`)을 Tibo의 활동 기준 시간대인 **미국 태평양 시간(PT: 겨울 PST -08:00 / 여름 PDT -07:00)**으로 환산한 뒤, 표현 유형에 따라 **정확(Exact)** 또는 **추정(Approximate)**으로 정규화합니다.
+원본 포스트 작성 시각(`postUtc`)을 **미국 태평양 시간(PT: PST -08:00 / PDT -07:00)** 기준으로 환산한 뒤 UTC → KST로 변환합니다.
 
-| 공지 표현 예시 | 정확도 | 정규화 기준 (PT → UTC → KST) | 위젯 표시 예시 |
+| 공지 표현 예시 | 정확도 | 신뢰도 | 정규화 기준 (PT → UTC → KST) |
 | --- | --- | --- | --- |
-| `"tomorrow by 4pm PST"` | `Exact` | 작성일 PT + 1일 16:00 PST → KST | `18:20:00` · `예정 리셋` |
-| `"in 2 hours"` | `Exact` | 작성 시각 + 2시간 → KST | `01:59:59` · `예정 리셋` |
-| `"We will reset again tomorrow"` | `Approximate` | 작성일 PT + 1일 **15:00 PT** (역대 리셋 집중 시간대) → KST | `~18:20:00` · `답변 예고` |
-| `"tomorrow morning"` | `Approximate` | 작성일 PT + 1일 **09:00 PT** → KST | `~12:20:00` · `예정(추정)` |
-| `"tomorrow evening / night"` | `Approximate` | 작성일 PT + 1일 **20:00 PT** → KST | `~23:20:00` · `예정(추정)` |
-| `"later today"` / `"tonight"` | `Approximate` | 작성일 PT **16:00 PT** / **21:00 PT** → KST | `~04:10:00` · `예정(추정)` |
-| `"on Friday"` | `Approximate` | 작성일 이후 다음 금요일 **15:00 PT** → KST | `~2d 05h` · `예정(추정)` |
+| `"tomorrow by 4pm PST"` | `Exact` | `ConfirmedCommitment` | 작성일 PT + 1일 16:00 PST → KST |
+| `"in 2 hours"` | `Exact` | `ConfirmedCommitment` | 작성 시각 + 2시간 → KST (작성 72h 초과 시 만료) |
+| `"by midnight PST"` | `Exact` | `ConfirmedCommitment` | 작성일 PT 다음 날 00:00 PST → KST |
+| `"We will reset again tomorrow"` | `Approximate` | **`Likely` (가능성 높음)** | 작성일 PT + 1일 **15:00 PT** → KST (작성 48h 초과 시 만료) |
+| `"later today"` / `"tonight"` | `Approximate` | **`Likely` (가능성 높음)** | 작성일 PT **16:00 PT** / **21:00 PT** → KST (작성 24h 초과 시 만료) |
 
-### 우선순위 규칙
-- 같은 날짜권(24시간 이내)에 **정확(`Exact`)** 공지와 **추정(`Approximate`)** 공지가 함께 있으면 **정확 공지를 우선** 채택합니다.
-- 모든 후보는 여전히 **현재 시각 이후(`> nowUtc`)**, **7일 이내(`<= nowUtc + 7일`)**, **기완료 리셋(`last_reset_at`) 미해당** 조건을 통과해야 표시됩니다.
+### 기완료 및 우선순위 규칙
+- **기완료 필터 (`IsAlreadyFulfilled`)**: 공지 이후 실제 글로벌 리셋(`last_reset_at`)이 발생한 경우, `Exact` 후보는 완료 후 **6시간 이내**, `Approximate` 후보(`tomorrow` 등)는 **30시간 이내** 예정 시각이면 이미 이행된 공지로 제외합니다.
+- **후보 우선순위**: `ConfirmedCommitment` > `Likely`, 같은 신뢰도·24시간 이내면 `Exact` > `Approximate`, 이후 가장 가까운 미래 시각 순으로 채택합니다.

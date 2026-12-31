@@ -8,7 +8,7 @@ namespace GPTResetWidget
     /// Tibo(@thsottiaux)의 X 공지/답변 텍스트에서 예정된 리셋 시각을
     /// '원본 포스트 작성 시각(postUtc)'과 '기준 시간대'로 재계산하고 KST로 환산합니다.
     /// - 정확한 시각 명시: Exact (예: "tomorrow by 4pm PST", "in 2 hours")
-    /// - 날짜/시간대만 명시: Approximate (예: "We will reset again tomorrow" → PT 오후 15:00 정규화)
+    /// - 날짜/시간대만 명시: Approximate (예: "We will reset again tomorrow" → PT 오후 15:00 정규화, 가능성 높음)
     /// </summary>
     public static class ScheduleParser
     {
@@ -24,6 +24,10 @@ namespace GPTResetWidget
 
         private static readonly Regex ClockTimeRegex = new Regex(
             @"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(PST|PDT|PT|EST|EDT|CST|CDT|UTC|GMT|KST|JST)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex MidnightTzRegex = new Regex(
+            @"\b(?:by|before|at)\s+midnight\s*(PST|PDT|PT|EST|EDT|UTC|GMT|KST)\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex TomorrowRegex = new Regex(
@@ -62,11 +66,13 @@ namespace GPTResetWidget
                 return null;
 
             DateTime anchorUtc = DateTime.SpecifyKind(postUtc.Value, DateTimeKind.Utc);
+            double postAgeHours = (nowUtc - anchorUtc).TotalHours;
 
             // 1) [Exact] "in X minutes" / "within 30 mins"
             Match minMatch = RelativeMinutesRegex.Match(normalizedText);
             if (minMatch.Success)
             {
+                if (postAgeHours > 24) { wasExpired = true; return null; }
                 int mins;
                 if (int.TryParse(minMatch.Groups[1].Value, out mins) && mins > 0 && mins <= 720)
                 {
@@ -79,6 +85,7 @@ namespace GPTResetWidget
             Match hrMatch = RelativeHoursRegex.Match(normalizedText);
             if (hrMatch.Success)
             {
+                if (postAgeHours > 72) { wasExpired = true; return null; }
                 int hours = ParseWordOrInt(hrMatch.Groups[1].Value, 1);
                 if (hours > 0 && hours <= 72)
                 {
@@ -131,6 +138,18 @@ namespace GPTResetWidget
                 return ValidateCandidate(candidateUtc, anchorUtc, nowUtc, tzToken, "clock-time", SchedulePrecision.Exact, out wasExpired);
             }
 
+            // 3-b) [Exact] "by midnight PST"
+            Match midMatch = MidnightTzRegex.Match(normalizedText);
+            if (midMatch.Success)
+            {
+                string tzToken = midMatch.Groups[1].Value.ToUpperInvariant();
+                TimeSpan offset = GetTimeZoneOffset(tzToken, anchorUtc);
+                DateTime anchorLocal = anchorUtc + offset;
+                DateTime targetLocal = anchorLocal.Date.AddDays(1); // 자정 = 다음 날 00:00
+                DateTime candidateUtc = DateTime.SpecifyKind(targetLocal - offset, DateTimeKind.Utc);
+                return ValidateCandidate(candidateUtc, anchorUtc, nowUtc, tzToken, "clock-midnight", SchedulePrecision.Exact, out wasExpired);
+            }
+
             // 4) [Approximate] 날짜만 명시된 확정 예고 (예: "We will reset again tomorrow")
             //    Tibo(OpenAI 샌프란시스코)의 활동 시간대인 미국 태평양 시간(PT) 기준으로 정규화
             TimeSpan ptOffset = GetTimeZoneOffset("PT", anchorUtc);
@@ -139,6 +158,9 @@ namespace GPTResetWidget
             Match tomMatch = TomorrowRegex.Match(normalizedText);
             if (tomMatch.Success)
             {
+                // 48시간 이상 지난 "tomorrow" 글은 이미 기한 경과로 간주
+                if (postAgeHours > 48) { wasExpired = true; return null; }
+
                 string part = tomMatch.Groups[1].Value.ToLowerInvariant();
                 int targetHourPt = 15; // 기본값: 역대 글로벌 리셋 집중 시간대(US 오후 3시 PT)
                 if (part == "morning") targetHourPt = 9;
@@ -152,6 +174,8 @@ namespace GPTResetWidget
             Match laterMatch = LaterTodayRegex.Match(normalizedText);
             if (laterMatch.Success)
             {
+                if (postAgeHours > 24) { wasExpired = true; return null; }
+
                 string expr = laterMatch.Groups[1].Value.ToLowerInvariant();
                 int targetHourPt = expr == "tonight" ? 21 : 16;
                 DateTime targetPt = anchorPt.Date.AddHours(targetHourPt);
@@ -165,6 +189,8 @@ namespace GPTResetWidget
             Match weekMatch = WeekdayRegex.Match(normalizedText);
             if (weekMatch.Success)
             {
+                if (postAgeHours > 168) { wasExpired = true; return null; }
+
                 DayOfWeek targetDow;
                 if (TryParseDayOfWeek(weekMatch.Groups[1].Value, out targetDow))
                 {
@@ -178,6 +204,8 @@ namespace GPTResetWidget
 
             if (SoonRegex.IsMatch(normalizedText))
             {
+                if (postAgeHours > 12) { wasExpired = true; return null; }
+
                 DateTime candidateUtc = anchorUtc.AddHours(1);
                 return ValidateCandidate(candidateUtc, anchorUtc, nowUtc, "UTC", "approx-soon", SchedulePrecision.Approximate, out wasExpired);
             }
@@ -212,7 +240,10 @@ namespace GPTResetWidget
                 PostUtc = postUtc,
                 SourceTimeZone = sourceTz,
                 MatchedRule = rule,
-                Precision = precision
+                Precision = precision,
+                ConfidenceLevel = precision == SchedulePrecision.Exact
+                    ? VerificationLevel.ConfirmedCommitment
+                    : VerificationLevel.Likely
             };
         }
 

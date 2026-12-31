@@ -20,6 +20,7 @@ namespace GPTResetWidget
     public enum VerificationLevel
     {
         Rejected,
+        Likely,
         ConfirmedCommitment
     }
 
@@ -28,6 +29,8 @@ namespace GPTResetWidget
         public VerificationLevel Level { get; set; }
         public string NormalizedText { get; set; }
         public string Reason { get; set; }
+        public bool IsGlobalSuppression { get; set; }
+        public string SuppressionReason { get; set; }
     }
 
     public sealed class ParsedSchedule
@@ -38,6 +41,7 @@ namespace GPTResetWidget
         public string MatchedRule { get; set; }
         public string SourceKind { get; set; }
         public SchedulePrecision Precision { get; set; }
+        public VerificationLevel ConfidenceLevel { get; set; }
         public string VerificationReason { get; set; }
     }
 
@@ -60,8 +64,14 @@ namespace GPTResetWidget
         /// <summary>시각이 명시되지 않아 시간대 정규화로 추정된 일정인지 여부.</summary>
         public bool IsApproximateSchedule { get; set; }
 
+        /// <summary>모호함이 남아 독자 검증에서 '가능성 높음(Likely)'으로 분류된 일정인지 여부.</summary>
+        public bool IsLikelySchedule { get; set; }
+
         /// <summary>진위 판정 및 정규화 사유 요약.</summary>
         public string VerificationSummary { get; set; }
+
+        /// <summary>최신 부인/휴식 공지로 이전 후보가 무효화된 경우 사유.</summary>
+        public string SuppressionSummary { get; set; }
 
         /// <summary>가장 최근 확인된 글로벌 리셋 시각(UTC).</summary>
         public DateTime? LastResetUtc { get; set; }
@@ -93,7 +103,7 @@ namespace GPTResetWidget
         /// <summary>이미 지난 공지를 걸러낸 개수.</summary>
         public int FilteredExpiredCount { get; set; }
 
-        /// <summary>농담/질문/부정/타인 작성 등으로 진위 탈락된 건수.</summary>
+        /// <summary>농담/질문/부정/타인 작성/전역 부인 등으로 진위 탈락된 건수.</summary>
         public int FilteredRejectedCount { get; set; }
 
         /// <summary>이번 주기에서 스캔한 공지·답변·리트윗 항목 수.</summary>
@@ -110,6 +120,7 @@ namespace GPTResetWidget
             ScheduledSourceTz = "";
             ScheduledSourceKind = "공지";
             VerificationSummary = "";
+            SuppressionSummary = "";
             Confidence = "";
             ErrorMessage = "";
             NextCheckUtc = DateTime.UtcNow.AddHours(1);
